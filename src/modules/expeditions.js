@@ -40,9 +40,9 @@ var CLS = {
 };
 
 var MIN_HEROES = 5;     /* меньше пяти свободных героев не отправляем   */
-var SYNC_WAIT = 1200;   /* пауза после запроса списка слотов            */
-var SEND_WAIT = 2000;   /* пауза после команды отправки                 */
-var FARM_WAIT = 1600;   /* пауза после команды сбора награды            */
+var SYNC_WAIT = 1000;   /* пауза после запроса списка слотов            */
+var SEND_WAIT = 1000;   /* пауза после команды отправки                 */
+var FARM_WAIT = 1000;   /* пауза после команды сбора награды            */
 
 class ExpeditionsModule extends HwuiModuleBase {
     static id = 'expeditions';

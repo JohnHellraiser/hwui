@@ -40,7 +40,7 @@ var CLS = {
     insertItem: 'game.command.rpc.hero.CommandHeroInsertItem'
 };
 
-var CRAFT_WAIT = 1200;   /* пауза после команды крафта / надевания */
+var CRAFT_WAIT = 1000;   /* пауза после команды крафта / надевания */
 var MISSION_WAIT = 1500; /* пауза между миссиями                 */
 var MISSION_LIMIT = 360000; /* предел ожидания боя, мс           */
 

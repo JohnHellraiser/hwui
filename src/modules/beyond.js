@@ -27,9 +27,9 @@ var CLS = {
     raid: 'game.mechanics.boss.model.CommandBossRaid'
 };
 var DEFAULT_LIMIT = 100;   /* лимит цены платного сундука в изумрудах   */
-var SYNC_WAIT = 1200;      /* пауза после bossGetAll                    */
-var RAID_WAIT = 1500;      /* пауза после рейда (в команде есть getAll) */
-var OPEN_WAIT = 1500;      /* пауза после открытия сундука              */
+var SYNC_WAIT = 1000;      /* пауза после bossGetAll                    */
+var RAID_WAIT = 1000;      /* пауза после рейда (в команде есть getAll) */
+var OPEN_WAIT = 1000;      /* пауза после открытия сундука              */
 var MAX_PASSES = 6;        /* предел проходов за цикл                   */
 
 class BeyondModule extends HwuiModuleBase {
