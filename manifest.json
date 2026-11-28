@@ -38,13 +38,13 @@
         "src/common.js",
         "src/module-base.js",
         "src/ui/panel.js",
-        "src/modules/diagnostics.js",
         "src/modules/rewards.js",
         "src/modules/expeditions.js",
+        "src/modules/beyond.js",
         "src/modules/shops.js",
         "src/modules/heroes.js",
-        "src/modules/beyond.js",
-        "src/modules/dungeon.js"
+        "src/modules/dungeon.js",
+        "src/modules/arena.js"
       ],
       "run_at": "document_idle",
       "world": "MAIN",
