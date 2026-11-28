@@ -1,0 +1,60 @@
+{
+  "manifest_version": 3,
+  "name": "HWUI — автоматизация Hero Wars",
+  "version": "2.0.7",
+  "description": "Модульный движок автоматизации: ядро, common, контракт модулей",
+  "minimum_chrome_version": "111",
+  "permissions": [
+    "storage",
+    "unlimitedStorage"
+  ],
+  "host_permissions": [
+    "https://www.hero-wars.com/*"
+  ],
+  "action": {
+    "default_title": "HWUI — панель автоматизации",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.hero-wars.com/*"
+      ],
+      "js": [
+        "src/bridge.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://www.hero-wars.com/*"
+      ],
+      "js": [
+        "src/core.js",
+        "src/common.js",
+        "src/module-base.js",
+        "src/ui/panel.js",
+        "src/modules/diagnostics.js",
+        "src/modules/rewards.js",
+        "src/modules/expeditions.js",
+        "src/modules/shops.js",
+        "src/modules/heroes.js",
+        "src/modules/beyond.js",
+        "src/modules/dungeon.js"
+      ],
+      "run_at": "document_idle",
+      "world": "MAIN",
+      "all_frames": false
+    }
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
