@@ -17,6 +17,8 @@
 
 var UND = String.fromCharCode(95, 95);
 
+var COM_WAIT = 500; 
+
 class RewardsModule extends HwuiModuleBase {
     static id = 'rewards';
     static title = 'Награды';
@@ -326,7 +328,7 @@ class RewardsModule extends HwuiModuleBase {
             this.error('квест ' + id + ': ' + e.message);
             return false;
         }
-        await this.wait(1000);
+        await this.wait(COM_WAIT);
         var fresh = this._questById(id);
         if (!fresh) return true;
         var ok = this._questState(fresh) === 3 ||
@@ -349,7 +351,7 @@ class RewardsModule extends HwuiModuleBase {
                 if (this.stopped) { this.warn('⏹ квесты: остановлено на ' + (i + 1) + '/' + list.length); break; }
                 this.info('[' + (i + 1) + '/' + list.length + '] ' + this._questText(list[i]));
                 if (await this._farmQuest(list[i])) collected++;
-                if (i < list.length - 1) await this.wait(600);
+                if (i < list.length - 1) await this.wait(COM_WAIT);
             }
             this.success('квесты: собрано ' + collected + ' из ' + list.length);
             return true;
@@ -370,110 +372,308 @@ class RewardsModule extends HwuiModuleBase {
         return this.common.findObjectByClass('game.mechanics.prestige.model.PlayerPrestigeData', clanData, 4);
     }
 
-    /** Имя метода сбора уровня престижа: ищется по сигнатуре (2 аргумента + request). */
-    _prestigeMethod() {
-        if (this._prestigeSendName !== undefined) return this._prestigeSendName;
-        this._prestigeSendName = null;
+    /** Имя метода списка команд по RPC-значению (кэшируется только успех). */
+    _prestigeRpcMethod(rpc) {
+        if (!this._prestigeRpcCache) this._prestigeRpcCache = {};
+        if (this._prestigeRpcCache[rpc]) return this._prestigeRpcCache[rpc];
         var host = this.common.prestigeCL;
-        if (!host) return null;
-        var proto = Object.getPrototypeOf(host);
-        while (proto && proto !== Object.prototype) {
-            var names = Object.keys(proto);
-            for (var i = 0; i < names.length; i++) {
-                var name = names[i];
-                if (name === UND + 'class' + UND || typeof proto[name] !== 'function') continue;
-                if (proto[name].length !== 2) continue;
-                if (proto[name].toString().indexOf('request(') === -1) continue;
-                this._prestigeSendName = name;
-                return name;
-            }
-            proto = Object.getPrototypeOf(proto);
-        }
-        return null;
+        var name = host ? this.common.methodUsingRpc(host, rpc) : null;
+        if (name) this._prestigeRpcCache[rpc] = name;
+        return name;
     }
 
-    /** Уровни престижа, уже собранные (массив чисел из модели). */
+    /** Сбор одного уровня: ищем по RPC, а не по арности — рядом есть
+     *  другие двухаргументные методы (GetRecipientsExtended). */
+    _prestigeMethod() {
+        return this._prestigeRpcMethod('clan_prestigeFarmReward');
+    }
+
+    /** Читает идентификатор (имя поля/метода) начиная с позиции pos. */
+    _prestigeReadIdent(src, pos) {
+        if (pos >= src.length) return null;
+        var ch = src.charAt(pos);
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              ch === '_' || ch === '$')) return null;
+        var end = pos + 1;
+        while (end < src.length) {
+            var c = src.charAt(end);
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c === '_' || c === '$')) break;
+            end++;
+        }
+        return { name: src.slice(pos, end), end: end };
+    }
+
+    /** Парсит исходник get_hasUnfarmedLevels без regex'а.
+     *  Возвращает { farmed, capClan, personal, desc, levelById, requirement } или null. */
+    _prestigeParseGate(source) {
+        var self = this;
+        var out = { farmed: null, capClan: null, personal: null,
+                    desc: null, levelById: null, requirement: null };
+
+        function isIdent(c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') || c === '_' || c === '$';
+        }
+
+        /* farmed: первое "c=this.NAME;" в инициализации цикла. */
+        var farmedAt = source.indexOf('c=this.');
+        if (farmedAt !== -1) {
+            var ident = self._prestigeReadIdent(source, farmedAt + 7);
+            if (ident) out.farmed = ident.name;
+        }
+
+        /* capClan: идентификатор НЕПОСРЕДСТВЕННО перед "()+1;" (this.WKh()+1;). */
+        var capAt = source.indexOf('()+1;');
+        if (capAt !== -1) {
+            var start = capAt;
+            while (start > 0 && isIdent(source.charAt(start - 1))) start--;
+            if (start >= 5 && start < capAt && source.slice(start - 5, start) === 'this.') {
+                out.capClan = source.slice(start, capAt);
+            }
+        }
+
+        /* personal: правая часть сравнения "<=this.NAME.O()" (IntProperty). */
+        var le = source.indexOf('<=this.');
+        if (le !== -1) {
+            var pi = self._prestigeReadIdent(source, le + 7);
+            if (pi && source.slice(pi.end, pi.end + 4) === '.O()') out.personal = pi.name;
+        }
+
+        /* desc + levelById + requirement: "this.XXX().YYY(e).ZZZ". */
+        var idx = 0;
+        while ((idx = source.indexOf('this.', idx)) !== -1) {
+            idx += 5;
+            var i1 = self._prestigeReadIdent(source, idx);
+            if (!i1) { idx++; continue; }
+            idx = i1.end;
+            if (source.charAt(idx) !== '(') continue;
+            var cp1 = source.indexOf(')', idx);
+            if (cp1 === -1 || source.charAt(cp1 + 1) !== '.') continue;
+            var i2 = self._prestigeReadIdent(source, cp1 + 2);
+            if (!i2 || source.charAt(i2.end) !== '(') continue;
+            var cp2 = source.indexOf(')', i2.end);
+            if (cp2 === -1 || source.charAt(cp2 + 1) !== '.') continue;
+            var i3 = self._prestigeReadIdent(source, cp2 + 2);
+            if (!i3) continue;
+            out.desc = i1.name;
+            out.levelById = i2.name;
+            out.requirement = i3.name;
+            break;
+        }
+
+        var ok = out.farmed && out.capClan && out.personal &&
+                 out.desc && out.levelById && out.requirement;
+        return ok ? out : null;
+    }
+
+
+    /** Уже собранные уровни престижа.
+     *  Берём числовой массив, упомянутый в исходнике get_hasUnfarmedLevels,
+     *  первым по позиции (основная лента), а не посторонний ($tb). */
     _prestigeFarmed() {
         var data = this._prestigeData();
         if (!data) return [];
-        var map = this.common.semMap(data);
-        var key = map && map.get_hasUnfarmedLevels;
+        var key = this.common.semMap(data)['get_hasUnfarmedLevels'];
         if (!key) return [];
-        var source = data[key].toString();
+        var source = '';
+        try { source = data[key].toString(); } catch (e) { return []; }
         var keys = Object.keys(data).filter(function (name) {
-            return name.indexOf(UND + UND) !== 0 && Array.isArray(data[name]) && data[name].every(function (x) { return typeof x === 'number'; });
+            if (name.indexOf(UND + UND) === 0) return false;
+            if (!Array.isArray(data[name])) return false;
+            if (!data[name].every(function (x) { return typeof x === 'number'; })) return false;
+            /* только массивы, реально упомянутые в исходнике геттера:
+               посторонние давали indexOf = -1 и лезли первыми при сортировке */
+            return source.indexOf('.' + name) !== -1;
         });
         keys.sort(function (a, b) { return source.indexOf('.' + a) - source.indexOf('.' + b); });
         return keys.length ? data[keys[0]] : [];
     }
 
-    /** Прочитать член модели, будь он полем или объявленным геттером.
-     *  Обёртки значений (ValueObject) разворачиваются. */
-    _prRead(obj, name) {
-        if (!obj || !name) return null;
-        try {
-            var value = obj[name];
-            if (typeof value === 'function') value = value.call(obj);
-            return this.common.pv(value);
-        } catch (e) {
-            return null;
-        }
-    }
-
-    /** Имена полей лимита личного вклада: разбираются из исходника
-     *  get_hasUnfarmedLevels тем же приёмом, что и _prestigeFarmed().
-     *  Кэшируются только имена — значения читаются заново каждый вызов. */
+    /** Пороги престижа выводятся из данных, без разбора исходников.
+     *  Строка уровня содержит: читаемое поле level, константу, счётчик id
+     *  и два монотонных порога — клановый (крупный) и личный (мелкий).
+     *  Кэшируется только успех; неудача повторяется не чаще раза в 2 с. */
     _prestigeKeys() {
-        if (this._prestigeKeysCache !== undefined) return this._prestigeKeysCache;
-        this._prestigeKeysCache = null;
+        if (this._prestigeKeysCache) return this._prestigeKeysCache;
+        var now = Date.now();
+        if (this._prestigeKeysAt && now - this._prestigeKeysAt < 2000) return null;
+        this._prestigeKeysAt = now;
+
         var data = this._prestigeData();
         if (!data) return null;
-        var map = this.common.semMap(data);
-        var key = map && map.get_hasUnfarmedLevels;
-        if (!key) return null;
-        var source = '';
-        try { source = String(data[key]); } catch (e) { return null; }
-        /* Порог: <список>().<строка>(<индекс>).<требование> <= <личный вклад>
-           Геттеры и поля в минифицированном коде выглядят по-разному, поэтому
-           скобки после имён необязательны, а индекс берётся любым выражением. */
-        var gate = source.match(/this\.([A-Za-z0-9_$]+)\(\)\.([A-Za-z0-9_$]+)\(([^)]*)\)\.([A-Za-z0-9_$]+)(?:\(\))?\s*<=\s*this\.([A-Za-z0-9_$]+)/);
-        var cap = source.match(/=\s*this\.([A-Za-z0-9_$]+)(?:\(\))?\s*\+\s*1/);
-        if (!gate || !cap) {
-            this.debug('престиж: разбор исходника не удался · ' + source.replace(/\s+/g, ' ').slice(0, 180));
-            return null;
+        var common = this.common;
+
+        /* описание уровней */
+        var desc = null;
+        Object.keys(data).forEach(function (k) {
+            if (desc || k.indexOf(UND + UND) === 0) return;
+            var v; try { v = data[k]; } catch (e) { return; }
+            if (v && typeof v === 'object' &&
+                (common.classOf(v) || '').indexOf('PrestigeDescription') !== -1) desc = v;
+        });
+        if (!desc) {
+            var sm = common.semMap(data);
+            Object.keys(sm).forEach(function (s) {
+                if (desc) return;
+                var v; try { v = data[sm[s]](); } catch (e) { return; }
+                if (v && typeof v === 'object' &&
+                    (common.classOf(v) || '').indexOf('PrestigeDescription') !== -1) desc = v;
+            });
         }
+        if (!desc) return null;
+
+        /* метод строки по номеру уровня: возвращает объект с полем level */
+        var byLevel = null, proto = Object.getPrototypeOf(desc);
+        while (proto && proto !== Object.prototype && !byLevel) {
+            Object.keys(proto).forEach(function (name) {
+                if (byLevel || typeof proto[name] !== 'function' || proto[name].length !== 1) return;
+                var src = ''; try { src = proto[name].toString(); } catch (e) { return; }
+                if (src.length > 400 || src.indexOf('request(') !== -1) return;
+                if (common.tbName && src.indexOf('.' + common.tbName + '(') !== -1) return;
+                var ok = true;
+                [2, 10, 38].forEach(function (lv) {
+                    if (!ok) return;
+                    var row; try { row = desc[name](lv); } catch (e) { ok = false; return; }
+                    if (!row || typeof row !== 'object' || row.level !== lv) ok = false;
+                });
+                if (ok) byLevel = name;
+            });
+            proto = Object.getPrototypeOf(proto);
+        }
+        if (!byLevel) return null;
+
+        var last = common.callGet(desc, 'get_lastLevel');
+        var maxLv = typeof last === 'number' && last > 0 && last <= 200 ? last : 100;
+        var rows = [];
+        for (var lv = 1; lv <= maxLv; lv++) {
+            var row = null; try { row = desc[byLevel](lv); } catch (e) { row = null; }
+            if (row) rows.push({ lv: lv, row: row });
+        }
+        if (rows.length < 3) return null;
+
+        var series = {};
+        rows.forEach(function (it) {
+            Object.keys(it.row).forEach(function (k) {
+                if (k.indexOf(UND + UND) === 0 || k === 'level') return;
+                if (typeof it.row[k] !== 'number') return;
+                if (!series[k]) series[k] = [];
+                series[k].push(it.row[k]);
+            });
+        });
+        var cand = [];
+        Object.keys(series).forEach(function (k) {
+            var a = series[k];
+            if (a.length !== rows.length) return;
+            if (a.every(function (x) { return x === a[0]; })) return;           /* константа */
+            if (a.every(function (x, i) { return i === 0 || x === a[i - 1] + 1; })) return; /* счётчик */
+            cand.push({ key: k, max: Math.max.apply(null, a) });
+        });
+        if (cand.length < 2) return null;
+        cand.sort(function (a, b) { return b.max - a.max; });
+
         this._prestigeKeysCache = {
-            desc: gate[1], index: gate[2], req: gate[4], personal: gate[5], cap: cap[1]
+            rows: rows,
+            clanReq: cand[0].key,
+            persReq: cand[1].key
         };
         return this._prestigeKeysCache;
     }
 
+    /** Несобранные уровни: клановый порог достигнут, личный вклад достаточен,
+     *  уровня нет в списке собранного. Порядок — по возрастанию. */
     _prestigeUnfarmed() {
         var data = this._prestigeData();
         if (!data) return [];
         var keys = this._prestigeKeys();
-        if (!keys) {
-            this.warn('престиж: лимит личного вклада не разобран — сбор пропущен');
-            return [];
-        }
-        var personal = this._prRead(data, keys.personal);
-        var capClan = this._prRead(data, keys.cap);
-        var desc = this._prRead(data, keys.desc);
-        if (typeof personal !== 'number' || typeof capClan !== 'number' || !desc) {
-            this.warn('престиж: лимит личного вклада не прочитан (вклад ' + personal +
-                ', предел ' + capClan + ') — сбор пропущен');
-            return [];
-        }
+        if (!keys) return [];
+        var common = this.common;
+
+        var vals = [];
+        Object.keys(data).forEach(function (k) {
+            if (k.indexOf(UND + UND) === 0) return;
+            var v; try { v = data[k]; } catch (e) { return; }
+            if (v && typeof v === 'object' &&
+                (common.classOf(v) || '').indexOf('IntProperty') !== -1) {
+                var n = common.pv(v);
+                if (typeof n === 'number') vals.push(n);
+            }
+        });
+        if (vals.length < 2) return [];
+        var personal = Math.min.apply(null, vals);
+        var clan = Math.max.apply(null, vals);
+
         var farmed = this._prestigeFarmed();
         var out = [];
-        for (var level = 1; level <= capClan; level++) {
-            if (farmed.indexOf(level) !== -1) continue;
-            var row = null;
-            try { row = desc[keys.index](level); } catch (e) { row = null; }
-            if (!row) continue;
-            var need = this._prRead(row, keys.req);
-            if (typeof need === 'number' && need <= personal) out.push(level);
+        keys.rows.forEach(function (it) {
+            if (it.row[keys.clanReq] > clan) return;
+            if (it.row[keys.persReq] > personal) return;
+            if (farmed.indexOf(it.lv) !== -1) return;
+            out.push(it.lv);
+        });
+        return out;
+    }
+
+    /** Ожидание engine.core.Deferred: then(onResolve, onReject).
+     *  Уже завершённый Deferred вызывает колбэк сразу. */
+    _prestigeAwait(deferred, ms) {
+        return new Promise(function (resolve) {
+            if (!deferred || typeof deferred.then !== 'function') {
+                resolve({ ok: false, reason: 'нет Deferred' });
+                return;
+            }
+            var done = false;
+            var timer = setTimeout(function () {
+                if (done) return;
+                done = true;
+                resolve({ ok: false, reason: 'таймаут' });
+            }, ms || 8000);
+            deferred.then(function (v) {
+                if (done) return;
+                done = true; clearTimeout(timer);
+                resolve({ ok: true, value: v });
+            }, function (e) {
+                if (done) return;
+                done = true; clearTimeout(timer);
+                resolve({ ok: false, reason: e });
+            });
+        });
+    }
+
+    /** Свежее состояние с сервера (тот же запрос, что шлёт окно престижа).
+     *  Локальная модель отстаёт — источник истины только этот ответ. */
+    async _prestigeInfo() {
+        var host = this.common.prestigeCL;
+        var name = this._prestigeRpcMethod('clan_prestigeGetInfo');
+        if (!host || !name || typeof host[name] !== 'function' || host[name].length !== 0) return null;
+        var d;
+        try { d = host[name](); } catch (e) {
+            this.warn('престиж: синхронизация не отправилась — ' + e.message);
+            return null;
         }
+        var r = await this._prestigeAwait(d, 8000);
+        if (!r.ok) {
+            this.warn('престиж: синхронизация не подтвердилась — ' + String(r.reason));
+            return null;
+        }
+        return r.value && typeof r.value === 'object' ? r.value : null;
+    }
+
+    /** Уровни к сбору по свежему ответу: клановый порог достигнут,
+     *  личный вклад достаточен, уровня нет в farmedPrestigeLevels. */
+    _prestigeClaimable(info) {
+        var keys = this._prestigeKeys();
+        if (!keys || !info) return [];
+        var farmed = Array.isArray(info.farmedPrestigeLevels) ? info.farmedPrestigeLevels : [];
+        var clan = info.prestigeCount, pers = info.userPrestigeCount;
+        if (typeof clan !== 'number' || typeof pers !== 'number') return [];
+        var out = [];
+        keys.rows.forEach(function (it) {
+            if (it.row[keys.clanReq] > clan) return;
+            if (it.row[keys.persReq] > pers) return;
+            if (farmed.indexOf(it.lv) !== -1) return;
+            out.push(it.lv);
+        });
         return out;
     }
 
@@ -489,22 +689,19 @@ class RewardsModule extends HwuiModuleBase {
             return false;
         }
         this._sent.prestige[level] = true;
-        try {
-            host[method](level, false);
-        } catch (e) {
+        var d;
+        try { d = host[method](level, false); } catch (e) {
             this.error('престиж ' + level + ': ' + e.message);
             return false;
         }
-        await this.wait(1200);
-        if (this._prestigeFarmed().indexOf(level) !== -1) {
+        /* подтверждение — ответ сервера, а не локальный массив */
+        var r = await this._prestigeAwait(d, 10000);
+        if (r.ok) {
             this.success('уровень престижа ' + level + ' собран');
             return true;
         }
-        await this.wait(2500);
-        var ok = this._prestigeFarmed().indexOf(level) !== -1;
-        if (ok) this.success('уровень престижа ' + level + ' собран (модель догнала)');
-        else this.warn('уровень престижа ' + level + ': не подтверждено, повтор заблокирован замком');
-        return ok;
+        this.warn('уровень престижа ' + level + ': сервер отклонил — ' + String(r.reason));
+        return false;
     }
 
     async collectPrestige() {
@@ -513,34 +710,75 @@ class RewardsModule extends HwuiModuleBase {
                 this.warn('престиж: отправка выключена флагом HWUI_PRESTIGE_SEND=false');
                 return true;
             }
-            var list = this._prestigeUnfarmed();
-            if (!list.length) {
-                this.debug('престиж: нечего собирать');
+            if (this._sent.prestigeAll) {
+                this.warn('престиж: сбор уже отклонён в этой сессии — повтор заблокирован');
                 return true;
             }
-            this.action('=== ⭐ ПРЕСТИЖ: ' + list.length + ' уровней к сбору ===');
-            var collected = 0;
-            var fails = 0;
-            for (var i = 0; i < list.length; i++) {
-                if (this.stopped) { this.warn('⏹ престиж: остановлено на ' + (i + 1) + '/' + list.length); break; }
-                this.info('[' + (i + 1) + '/' + list.length + '] уровень ' + list[i]);
-                if (await this._farmPrestigeLevel(list[i])) {
-                    collected++;
-                    fails = 0;
-                } else {
-                    fails++;
-                    /* Два отказа подряд — уровень не подтверждён, значит запрос
-                       для игры невалиден (например, уровень ещё не открыт).
-                       Продолжать нельзя: серия таких запросов роняет игру. */
-                    if (fails >= 2) {
-                        this.warn('⛔ престиж: два уровня подряд не подтвердились — останавливаюсь, ' +
-                            'чтобы не ломать игру (похоже, уровни выше ' + list[i] + ' ещё недоступны)');
-                        break;
-                    }
-                }
-                if (i < list.length - 1) await this.wait(400);
+
+            var info = await this._prestigeInfo();
+            if (!info) {
+                this.warn('престиж: свежее состояние не получено — сбор пропущен');
+                return false;
             }
-            this.success('престиж: собрано ' + collected + ' из ' + list.length);
+            var list = this._prestigeClaimable(info);
+            var before = Array.isArray(info.farmedPrestigeLevels) ? info.farmedPrestigeLevels.length : 0;
+            if (!list.length) {
+                this.debug('престиж: нечего собирать (собрано ' + before + ')');
+                return true;
+            }
+            this.action('=== ⭐ ПРЕСТИЖ: ' + list.length + ' уровней к сбору [' + list.join(',') + '] ===');
+            if (this.stopped) { this.warn('⏹ престиж: остановлено'); return false; }
+
+            var host = this.common.prestigeCL;
+            var all = this._prestigeRpcMethod('clan_prestigeFarmAllRewards');
+            var collected = 0;
+
+            if (all && typeof host[all] === 'function' && host[all].length === 0) {
+                /* один запрос — как кнопка «Собрать всё» */
+                var d;
+                try { d = host[all](); } catch (e) {
+                    this.error('престиж: ' + e.message);
+                    this._sent.prestigeAll = true;
+                    return false;
+                }
+                var r = await this._prestigeAwait(d, 12000);
+                if (!r.ok) {
+                    this.error('⛔ престиж: сервер отклонил сбор — ' + String(r.reason));
+                    this._sent.prestigeAll = true;
+                    return false;
+                }
+                var after = r.value && Array.isArray(r.value.farmedPrestigeLevels)
+                    ? r.value.farmedPrestigeLevels : null;
+                if (after) {
+                    collected = after.length - before;
+                    this.success('престиж: собрано ' + collected + ' уровней (всего ' + after.length + ')');
+                } else {
+                    collected = list.length;
+                    this.success('престиж: сбор подтверждён сервером');
+                }
+            } else {
+                /* фолбэк: по одному уровню, с остановкой на первом отказе */
+                for (var i = 0; i < list.length; i++) {
+                    if (this.stopped) { this.warn('⏹ престиж: остановлено на ' + (i + 1) + '/' + list.length); break; }
+                    this.info('[' + (i + 1) + '/' + list.length + '] уровень ' + list[i]);
+                    if (await this._farmPrestigeLevel(list[i])) collected++;
+                    else { this._sent.prestigeAll = true; break; }
+                    if (i < list.length - 1) await this.wait(COM_WAIT);
+                }
+                this.success('престиж: собрано ' + collected + ' из ' + list.length);
+            }
+
+            var check = await this._prestigeInfo();
+            if (check) {
+                var total = Array.isArray(check.farmedPrestigeLevels) ? check.farmedPrestigeLevels.length : 0;
+                this.info('престиж: всего собрано ' + total +
+                    ' | осталось [' + this._prestigeClaimable(check).join(',') + ']');
+            }
+            if (this.common.errorPopup()) {
+                this.error('⛔ престиж: игра показала окно ошибки — дальнейший сбор заблокирован');
+                this._sent.prestigeAll = true;
+                return false;
+            }
             return true;
         });
     }
@@ -635,7 +873,7 @@ class RewardsModule extends HwuiModuleBase {
                 return false;
             }
             this.success('артемиум собран' + (reward ? '' : ' (без подробностей награды)'));
-            await this.wait(600);
+            await this.wait(COM_WAIT);
             return true;
         });
     }
@@ -1019,7 +1257,7 @@ class RewardsModule extends HwuiModuleBase {
                     if (this.stopped) { this.warn('⏹ сезоны: остановлено на ' + (i + 1) + '/' + list.length); return false; }
                     this.info('[' + (i + 1) + '/' + list.length + '] [' + list[i].season + '] ' + list[i].text);
                     if (await this._claimSeason(list[i].id)) total++;
-                    if (i < list.length - 1) await this.wait(600);
+                    if (i < list.length - 1) await this.wait(COM_WAIT);
                 }
             }
             if (total) this.success('сезоны: собрано ' + total);
@@ -1120,7 +1358,7 @@ class RewardsModule extends HwuiModuleBase {
             this.error('лента пропуска: ' + e.message);
             return false;
         }
-        await this.wait(1200);
+        await this.wait(1000);
         var free = this._bpFreeFarmed(item.entry);
         var paid = this._bpPaidFarmed(item.entry);
         var ok = this.common.mapGet(free, item.level) === true || this.common.mapGet(paid, item.level) === true;
@@ -1142,7 +1380,7 @@ class RewardsModule extends HwuiModuleBase {
                 if (this.stopped) { this.warn('⏹ лента пропуска: остановлено на ' + (i + 1) + '/' + list.length); break; }
                 this.info('[' + (i + 1) + '/' + list.length + '] [' + list[i].season + '] уровень ' + list[i].level);
                 if (await this._farmBpLevel(list[i])) collected++;
-                if (i < list.length - 1) await this.wait(400);
+                if (i < list.length - 1) await this.wait(COM_WAIT);
             }
             this.success('лента пропуска: получено ' + collected + ' из ' + list.length);
             return true;
@@ -1221,7 +1459,7 @@ class RewardsModule extends HwuiModuleBase {
             this.error('почта ' + id + ': ' + e.message);
             return false;
         }
-        await this.wait(1500);
+        await this.wait(1000);
         var still = this._mailList().filter(function (item) { return common.callGet(item, 'get_id') === id; });
         var ok = still.length === 0 || common.callGet(still[0], 'get_read') === true;
         if (!ok) this.warn('письмо ' + id + ' не изменилось');
@@ -1243,7 +1481,7 @@ class RewardsModule extends HwuiModuleBase {
                 this.info('[' + (i + 1) + '/' + list.length + '] id=' + common.callGet(list[i], 'get_id') +
                     ' тип=' + common.callGet(list[i], 'get_type'));
                 if (await this._farmMail(list[i])) collected++;
-                if (i < list.length - 1) await this.wait(500);
+                if (i < list.length - 1) await this.wait(COM_WAIT);
             }
             this.success('почта: собрано ' + collected + ' из ' + list.length);
             return true;
@@ -1297,7 +1535,7 @@ class RewardsModule extends HwuiModuleBase {
                 this.error('клан: ' + e.message);
                 return false;
             }
-            await this.wait(1500);
+            await this.wait(1000);
             var after = this._clanState();
             var ok = !after || after.friendsCount === 0;
             if (ok) this.success('подарки клану отправлены');
@@ -1475,7 +1713,7 @@ class RewardsModule extends HwuiModuleBase {
 
             common.send(command);
             this.success('ежедневка: команда отправлена (режим ' + mode + ')');
-            await this.wait(2500);
+            await this.wait(1500);
             var singleAfter = common.callSem(data, 'get_availableSingle') === true;
             var doubleAfter = common.callSem(data, 'get_availableDouble') === true;
             var reset = (mode === 0) ? !singleAfter : (mode === 2) ? !doubleAfter : (!singleAfter && !doubleAfter);
@@ -1558,7 +1796,7 @@ class RewardsModule extends HwuiModuleBase {
                 this.error('распродажа обликов: ' + e.message);
                 return false;
             }
-            await this.wait(2500);
+            await this.wait(1500);
             var ok = this._offerObtained(offer) === true;
             if (ok) this.success('распродажа обликов: награда получена');
             else this.warn('распродажа обликов: флаг не встал');
@@ -1586,7 +1824,7 @@ class RewardsModule extends HwuiModuleBase {
             this.warn('попап камней обликов: не закрылся — ' + e.message);
             return false;
         }
-        await this.wait(600);
+        await this.wait(COM_WAIT);
         var still = false;
         common.windows.stack().forEach(function (w) {
             if (common.classOf(w) === CLS) still = true;
@@ -1649,7 +1887,7 @@ class RewardsModule extends HwuiModuleBase {
                 this.error('Валькирия: ' + e.message);
                 return false;
             }
-            await this.wait(2000);
+            await this.wait(1000);
             var ok = this._valkyrieCanFarm() === false;
             if (ok) this.success('Валькирия: подарок получен');
             else this.warn('Валькирия: canFarm всё ещё true');

@@ -16,10 +16,16 @@
  * Команда боя — только сохранённая в игре (последняя для миссий). Своя
  * команда не собирается: нет сохранённой — прокачка останавливается.
  *
+ * «Анализ героев» (report): сведения только в консоль браузера —
+ * таблица героев 4★+ и таблица питомцев с рамкой не ниже синей,
+ * под каждой таблицей массив; сортировка по любому столбцу через
+ * HWUI_REPORT.sort(...). В лог ядра — только «Сведения выведены в консоль».
+ *
  * Правила переноса:
  *   • ни одного обфусцированного имени — только полные имена Haxe-классов
  *     через clsRef и поиск методов по конструкции;
- *   • ни одного console.log — только лог ядра с префиксом модуля;
+ *   • ни одного console.log — только лог ядра с префиксом модуля
+ *     (единственное исключение — report(), где таблицы нужны в консоли);
  *   • остановка через ядро: this.stopped и this.wait().
  * ===================================================================== */
 (function (global) {
@@ -44,6 +50,16 @@ var CRAFT_WAIT = 1000;   /* пауза после команды крафта / 
 var MISSION_WAIT = 1500; /* пауза между миссиями                 */
 var MISSION_LIMIT = 360000; /* предел ожидания боя, мс           */
 
+/* Столбцы статов отчёта: русское сокращение -> читаемое имя в BattleStats. */
+var REPORT_STATS = [
+    ['ХП', 'hp'], ['Сил', 'strength'], ['Инт', 'intelligence'], ['Лов', 'agility'],
+    ['Брн', 'armor'], ['МгС', 'magicPower'], ['ФзА', 'physicalAttack'],
+    ['МгЗ', 'magicResist'], ['Укл', 'dodge'], ['ПрБ', 'armorPenetration'],
+    ['Крт', 'physicalCritChance'], ['Вмп', 'lifesteal'], ['ПрМ', 'magicPenetration']
+];
+/* Порядок рамок для фильтра питомцев («не ниже синей» = rank >= 2). */
+var REPORT_FRAME_RANK = { white: 0, green: 1, blue: 2, purple: 3, orange: 4, red: 5 };
+
 class HeroesModule extends HwuiModuleBase {
     static id = 'heroes';
     static title = 'Герои';
@@ -63,7 +79,7 @@ class HeroesModule extends HwuiModuleBase {
             title: this.title,
             text: 'Герои: список от сильнейшего к слабейшему. Выбор героя запускает ' +
                 'прокачку — крафт и надевание снаряжения, затем фарм недостающих ' +
-                'компонентов в миссиях.',
+                'компонентов в миссиях. «Анализ героев» выводит таблицы в консоль.',
             actions: [
                 { label: 'Прокачать героя', action: 'upgradeHero' },
                 { label: 'Анализ героев', action: 'report' }
@@ -767,25 +783,346 @@ class HeroesModule extends HwuiModuleBase {
         return { heroId: ctx.heroId, ready: false, missing: analysis.missing.length };
     }
 
-    /** Краткий отчёт по всем героям: показатель и заполненность слотов. */
+    /* ======================= ОТЧЁТ В КОНСОЛЬ ======================= */
+    /* Единственное место, где пишем в console напрямую: таблицы нужны
+       именно в консоли браузера. В лог ядра уходит только итоговая строка. */
+
+    _rpByClass(host, frag) {
+        var out = null;
+        if (!host || typeof host !== 'object') return out;
+        var self = this;
+        Object.keys(host).forEach(function (k) {
+            if (out || k.indexOf('__') === 0) return;
+            var v; try { v = host[k]; } catch (e) { return; }
+            if (v && typeof v === 'object' && (self.common.classOf(v) || '').indexOf(frag) !== -1) out = v;
+        });
+        return out;
+    }
+
+    _rpArray(host, minLen) {
+        var out = null;
+        if (!host || typeof host !== 'object') return out;
+        Object.keys(host).forEach(function (k) {
+            if (out || k.indexOf('__') === 0) return;
+            var v; try { v = host[k]; } catch (e) { return; }
+            if (Array.isArray(v) && v.length >= (minLen || 1)) out = v;
+        });
+        return out;
+    }
+
+    _rpIdent(obj) {
+        if (!obj || typeof obj !== 'object') return null;
+        var direct = this.common.callGet(obj, 'get_ident');
+        if (typeof direct === 'string' && direct) return direct;
+        var out = null, self = this;
+        Object.keys(obj).forEach(function (k) {
+            if (out || k.indexOf('__') === 0) return;
+            var v; try { v = obj[k]; } catch (e) { return; }
+            if (!v || typeof v !== 'object') return;
+            var s = self.common.callGet(v, 'get_ident');
+            if (typeof s === 'string' && s) out = s;
+        });
+        return out;
+    }
+
+    _rpFrame(obj) {
+        var id = this._rpIdent(obj);
+        if (id == null) return '—';
+        id = String(id);
+        var i = 0;
+        while (i < id.length && (id.charAt(i) < '0' || id.charAt(i) > '9')) i++;
+        var base = id.slice(0, i), n = parseInt(id.slice(i), 10);
+        if (!isFinite(n) || n <= 0) return base;
+        var plus = '';
+        for (var k = 0; k < n; k++) plus += '+';
+        return base + plus;
+    }
+
+    _rpFrameRank(frame) {
+        var base = String(frame || '').split('+')[0];
+        return REPORT_FRAME_RANK.hasOwnProperty(base) ? REPORT_FRAME_RANK[base] : -1;
+    }
+
+    _rpStars(entry) {
+        var obj = this._rpByClass(this.common.callGet(entry, 'get_star'), 'EvolutionStar');
+        var id = obj ? this.common.callGet(obj, 'get_id') : null;
+        return typeof id === 'number' ? id : null;
+    }
+
+    _rpLevel(entry) {
+        var lv = this.common.callGet(entry, 'get_level');
+        return lv && typeof lv.level === 'number' ? lv.level : null;
+    }
+
+    _rpRole(entry) {
+        var desc = this.common.callGet(entry, 'get_hero') || this.common.callGet(entry, 'get_pet');
+        var role = desc ? this.common.callGet(desc, 'get_role') : null;
+        if (!role) return '—';
+        var list = this.common.unwrapArray(this.common.callGet(role, 'get_localizedExtendedRoleList'));
+        if (!Array.isArray(list) || !list.length) {
+            return this.common.callGet(role, 'get_localizedPrimaryRole') || '—';
+        }
+        var names = list.map(String);
+        return names.length > 1 ? names[0] + ' (' + names.slice(1).join(', ') + ')' : names[0];
+    }
+
+    /** Выкачанные узлы вознесения: только ранги не выше текущего. */
+    _rpAscensions(entry) {
+        var asc = this._rpByClass(entry, 'PlayerHeroAscensions');
+        if (!asc) return 0;
+        var self = this, cur = null, map = null;
+        Object.keys(asc).forEach(function (k) {
+            if (k.indexOf('__') === 0) return;
+            var v; try { v = asc[k]; } catch (e) { return; }
+            if (!v || typeof v !== 'object') return;
+            var cls = self.common.classOf(v) || '';
+            if (cur === null && cls.indexOf('IntProperty') !== -1) cur = self.common.pv(v);
+            if (!map && typeof v.keys === 'function' && typeof v.get === 'function') map = v;
+        });
+        if (!map || typeof cur !== 'number') return 0;
+        var total = 0;
+        this.common.mapKeys(map).forEach(function (id) {
+            if (typeof id !== 'number' || id > cur) return;
+            var rank = self.common.mapGet(map, id);
+            if (!rank || (self.common.classOf(rank) || '').indexOf('AscensionRank') === -1) return;
+            var nodes = self._rpArray(rank, 1);
+            if (!nodes) return;
+            nodes.forEach(function (n) {
+                if (!n || typeof n !== 'object') return;
+                Object.keys(n).forEach(function (k2) {
+                    if (k2.indexOf('__') === 0) return;
+                    var p; try { p = n[k2]; } catch (e) { return; }
+                    if (p && typeof p === 'object' &&
+                        (self.common.classOf(p) || '').indexOf('BooleanProperty') !== -1 &&
+                        self.common.pv(p) === true) total++;
+                });
+            });
+        });
+        return total;
+    }
+
+    _rpHeroRow(h, inv) {
+        var self = this, common = this.common, e = h.entry;
+        var eq = common.callGet(e, 'get_equipment');
+        var states = null;
+        Object.keys(eq || {}).forEach(function (k) {
+            if (states || k.indexOf('__') === 0) return;
+            var v; try { v = eq[k]; } catch (x) { return; }
+            if (Array.isArray(v) && v.length === 6 &&
+                v.every(function (x) { return typeof x === 'number'; })) states = v;
+        });
+
+        var sarr = this._rpArray(common.callGet(e, 'get_skillData'), 1);
+        var skills = (sarr || []).map(function (s) { return common.callGet(s, 'get_level'); }).join('/');
+
+        var runes = this._rpByClass(e, 'PlayerHeroRunes');
+        var rstats = null, types = null;
+        Object.keys(runes || {}).forEach(function (k) {
+            if (k.indexOf('__') === 0) return;
+            var v; try { v = runes[k]; } catch (x) { return; }
+            if (Array.isArray(v) && v.length &&
+                (common.classOf(v[0]) || '').indexOf('RuneTypeDescription') !== -1) types = v;
+            else if (v && typeof v === 'object' && common.classOf(v) === 'battle.BattleStats') rstats = v;
+        });
+        var glyphs = (types && rstats) ? types.map(function (t) {
+            var arr = self._rpArray(t, 40);
+            var val = rstats[common.callGet(t, 'get_stat')];
+            var lvl = (arr && typeof val === 'number') ? arr.indexOf(val) : -1;
+            return lvl >= 0 ? lvl : 0;
+        }).join('/') : '';
+
+        var arts = this._rpByClass(e, 'PlayerHeroArtifacts');
+        var alist = arts ? common.callGet(arts, 'get_list') : null;
+        var artifacts = (alist || []).map(function (a) { return common.callGet(a, 'get_level'); }).join('/');
+
+        var bs = common.callGet(e, 'get_battleStats');
+        var row = {
+            'Имя': h.name,
+            'Мощь': h.power,
+            'Ур': this._rpLevel(e),
+            'Зв': this._rpStars(e),
+            'Камни душ': this._rpHeroSoul(e, inv),
+            'Роль': this._rpRole(e),
+            'Рамка': this._rpFrame(common.callGet(eq, 'get_color')),
+            'Вещи': states ? states.filter(function (s) { return s !== -1; }).length : 0,
+            'Умения': skills,
+            'Символы': glyphs,
+            'Дар': common.callGet(e, 'get_titanGiftLevel'),
+            'Артефакты': artifacts,
+            'Вознесение': this._rpAscensions(e)
+        };
+        REPORT_STATS.forEach(function (p) {
+            var v = bs ? bs[p[1]] : null;
+            row[p[0]] = typeof v === 'number' ? Math.round(v) : null;
+        });
+        return row;
+    }
+
+    /** Порог камней душ до следующей звезды (пара накопительное/за-звезду). */
+    _rpNextStarNeed(entry, stars) {
+        var common = this.common, self = this;
+        var starData = common.callGet(entry, 'get_star');
+        var starObj = this._rpByClass(starData, 'EvolutionStar');
+        if (!starData || !starObj || typeof stars !== 'number') return null;
+        var nextData = null;
+        Object.keys(starData).forEach(function (k) {
+            if (nextData || k.indexOf('__') === 0) return;
+            var v; try { v = starData[k]; } catch (x) { return; }
+            if (!v || common.classOf(v) !== common.classOf(starData)) return;
+            if (common.callGet(self._rpByClass(v, 'EvolutionStar'), 'get_id') === stars + 1) nextData = v;
+        });
+        if (!nextData) return null;
+        var nStar = this._rpByClass(nextData, 'EvolutionStar'), cur = {}, nxt = {};
+        Object.keys(starObj).forEach(function (k) {
+            if (k.indexOf('__') !== 0 && typeof starObj[k] === 'number') cur[k] = starObj[k];
+        });
+        Object.keys(nStar || {}).forEach(function (k) {
+            if (k.indexOf('__') !== 0 && typeof nStar[k] === 'number') nxt[k] = nStar[k];
+        });
+        var need = null;
+        Object.keys(nxt).forEach(function (a) {
+            Object.keys(nxt).forEach(function (b) {
+                if (a === b || need !== null) return;
+                if (typeof cur[a] === 'number' && nxt[a] - cur[a] === nxt[b]) need = nxt[b];
+            });
+        });
+        return need;
+    }
+
+    /** Камни душ героя: есть/порог; на 6★ — прочерк. */
+    _rpHeroSoul(entry, inv) {
+        var stars = this._rpStars(entry);
+        if (stars === 6) return '—';
+        var desc = this.common.callGet(entry, 'get_hero');
+        var soul = null;
+        if (inv && desc) {
+            var c = this.common.inventoryCounters(inv, desc);
+            if (c && c.frag) { try { soul = inv[c.frag](desc); } catch (x) { soul = null; } }
+        }
+        var need = this._rpNextStarNeed(entry, stars);
+        return (soul == null ? '?' : soul) + '/' + (need == null ? '?' : need);
+    }
+
+    _rpPetRow(pet, inv) {
+        var self = this, common = this.common;
+        var desc = common.callGet(pet, 'get_pet');
+        var starData = common.callGet(pet, 'get_star');
+        var starObj = this._rpByClass(starData, 'EvolutionStar');
+        var stars = common.callGet(starObj, 'get_id');
+        var color = common.callGet(pet, 'get_color');
+        var enc = this._rpByClass(pet, 'PlayerPetEnchantment');
+
+        var cf = null, items = null;
+        Object.keys(enc || {}).forEach(function (k) {
+            if (k.indexOf('__') === 0) return;
+            var v; try { v = enc[k]; } catch (x) { return; }
+            if (Array.isArray(v) && v.length === 6 && typeof v[0] === 'number') cf = v;
+        });
+        Object.keys(color || {}).forEach(function (k) {
+            if (k.indexOf('__') === 0) return;
+            var v; try { v = color[k]; } catch (x) { return; }
+            if (Array.isArray(v) && v.length === 6 && v[0] && typeof v[0] === 'object') items = v;
+        });
+        var equipped = 0, maxed = 0;
+        if (cf && items) cf.forEach(function (v, i) {
+            var mx = common.callGet(items[i], 'get_maxLevel');
+            if (typeof v === 'number' && v >= 0) equipped++;
+            if (typeof v === 'number' && typeof mx === 'number' && v >= mx) maxed++;
+        });
+
+        var soul = null;
+        if (inv && desc) {
+            var c = common.inventoryCounters(inv, desc);
+            if (c && c.frag) { try { soul = inv[c.frag](desc); } catch (x) { soul = null; } }
+        }
+
+        var nextData = null;
+        Object.keys(starData || {}).forEach(function (k) {
+            if (nextData || k.indexOf('__') === 0) return;
+            var v; try { v = starData[k]; } catch (x) { return; }
+            if (!v || common.classOf(v) !== common.classOf(starData)) return;
+            if (common.callGet(self._rpByClass(v, 'EvolutionStar'), 'get_id') === stars + 1) nextData = v;
+        });
+        var need = null;
+        if (nextData && starObj) {
+            var nStar = this._rpByClass(nextData, 'EvolutionStar'), cur = {}, nxt = {};
+            Object.keys(starObj).forEach(function (k) {
+                if (k.indexOf('__') !== 0 && typeof starObj[k] === 'number') cur[k] = starObj[k];
+            });
+            Object.keys(nStar || {}).forEach(function (k) {
+                if (k.indexOf('__') !== 0 && typeof nStar[k] === 'number') nxt[k] = nStar[k];
+            });
+            Object.keys(nxt).forEach(function (a) {
+                Object.keys(nxt).forEach(function (b) {
+                    if (a === b || need !== null) return;
+                    if (typeof cur[a] === 'number' && nxt[a] - cur[a] === nxt[b]) need = nxt[b];
+                });
+            });
+        }
+
+        return {
+            'Имя': common.callGet(pet, 'get_name'),
+            'Мощь': common.pv(this._rpByClass(pet, 'IntPropertyWriteable')),
+            'Ур': this._rpLevel(pet),
+            'Рамка': this._rpFrame(color),
+            'Зв': stars,
+            'Камни душ': (soul == null ? '?' : soul) + '/' + (need == null ? 'макс' : need),
+            'Снаряжение': equipped + '/' + maxed
+        };
+    }
+
+    _rpPrint(rows, col, desc) {
+        var out = rows.slice();
+        out.sort(function (a, b) {
+            var x = a[col], y = b[col];
+            if (typeof x === 'number' && typeof y === 'number') return desc ? y - x : x - y;
+            x = String(x); y = String(y);
+            return desc ? (x < y ? 1 : x > y ? -1 : 0) : (x > y ? 1 : x < y ? -1 : 0);
+        });
+        console.table(out);
+        console.log(out);
+        return out;
+    }
+
+    /** Сведения по героям 4★+ и питомцам от синей рамки — в консоль браузера. */
     report() {
         if (!this.requireGame()) return false;
-        var list = this._heroes();
-        if (!list.length) {
-            this.warn('⛔ герои не найдены — данные игрока ещё не загрузились');
-            return false;
-        }
-        this.action('📋 ГЕРОИ: ' + list.length);
-        var self = this;
-        var rows = list.map(function (hero) {
-            var ctx = self._gearContext(hero.id);
-            var filled = ctx ? ctx.states.filter(function (s) { return s !== -1; }).length : null;
-            var text = 'показатель ' + (typeof hero.power === 'number' ? hero.power : '?') +
-                ' | слотов ' + (filled == null ? '?' : filled + '/6');
-            self.log('   • ' + hero.name + ' (ID: ' + hero.id + ') | ' + text, 'debug');
-            return { id: hero.id, name: hero.name, power: hero.power, filled: filled };
+        var self = this, common = this.common;
+
+        var inv = common.findObjectByClass(CLS.inventory, common.player(), 4);
+        var heroes = this._heroes()
+            .map(function (h) { return self._rpHeroRow(h, inv); })
+            .filter(function (r) { return typeof r['Зв'] === 'number' && r['Зв'] >= 4; });
+
+
+        var pd = common.findInstance('game.model.user.hero.PlayerPetData', 8);
+        var pets = [];
+        Object.keys(pd || {}).forEach(function (k) {
+            if (k.indexOf('__') === 0) return;
+            var v; try { v = pd[k]; } catch (x) { return; }
+            if (!v || typeof v !== 'object' || typeof v.keys !== 'function') return;
+            common.mapKeys(v).forEach(function (id) {
+                var e = common.mapGet(v, id);
+                if (common.classOf(e) === 'game.model.user.hero.PlayerPetEntry') pets.push(e);
+            });
         });
-        return rows;
+        var petRows = pets
+            .map(function (p) { return self._rpPetRow(p, inv); })
+            .filter(function (r) { return self._rpFrameRank(r['Рамка']) >= 2; });
+
+        this._rpPrint(heroes, 'Мощь', true);
+        this._rpPrint(petRows, 'Мощь', true);
+
+        global.HWUI_REPORT = {
+            heroes: heroes,
+            pets: petRows,
+            sort: function (table, col, desc) {
+                return self._rpPrint(table === 'pets' ? petRows : heroes, col || 'Мощь', desc !== false);
+            }
+        };
+
+        this.success('Сведения выведены в консоль');
+        return { heroes: heroes.length, pets: petRows.length };
     }
 
     _msg(e) {

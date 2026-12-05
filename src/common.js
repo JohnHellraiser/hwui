@@ -443,7 +443,14 @@ class HwuiCommon {
      * Возвращает { CM, manager, questCL, bossCL, prestigeCL, tbName }.
      */
     resolveCommands() {
-        if (this._resolved) return this._resolved;
+        var cached = this._resolved;
+        if (cached && cached.manager && cached.questCL && cached.bossCL &&
+            cached.prestigeCL && cached.tbName) return cached;
+        var now = Date.now();
+        if (this._resolveAt && now - this._resolveAt < 1500) {
+            return cached || { CM: null, manager: null, questCL: null, bossCL: null, prestigeCL: null, tbName: null };
+        }
+        this._resolveAt = now;
         var self = this;
         var result = { CM: null, manager: null, questCL: null, bossCL: null, prestigeCL: null, tbName: null };
         var CM = this.clsRef('game.command.CommandManager');
@@ -478,7 +485,9 @@ class HwuiCommon {
             });
         }
 
-        this._resolved = result;
+        if (result.manager && result.questCL && result.bossCL && result.prestigeCL && result.tbName) {
+            this._resolved = result;
+        }
         return result;
     }
 
